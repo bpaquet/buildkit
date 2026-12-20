@@ -576,9 +576,9 @@ func (s3Client *s3Client) getManifest(ctx context.Context, key string, config *c
 	return true, nil
 }
 
-func (s3Client *s3Client) getReader(ctx context.Context, key string, offset int64) (io.ReadCloser, error) {
+func (s3Client *s3Client) getReader(ctx context.Context, key string, offset, size int64) (io.ReadCloser, error) {
 	if s3Client.downloadConfig.concurrency > 0 {
-		return s3Client.getDownloaderReader(ctx, key, offset)
+		return s3Client.getDownloaderReader(ctx, key, offset, size)
 	}
 	input := &s3.GetObjectInput{
 		Bucket: &s3Client.bucket,
@@ -605,21 +605,26 @@ func (c *cancelReadCloser) Close() error {
 	return nil
 }
 
-func (s3Client *s3Client) getDownloaderReader(ctx context.Context, key string, offset int64) (io.ReadCloser, error) {
+// getDownloaderReader streams the blob from offset using parallel ranged GETs.
+// The transfer manager only understands closed ranges ("bytes=start-end"), so
+// the blob size is needed to express "from offset to the end".
+func (s3Client *s3Client) getDownloaderReader(ctx context.Context, key string, offset, size int64) (io.ReadCloser, error) {
+	if offset >= size && offset > 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	input := &transfermanager.GetObjectInput{
 		Bucket: &s3Client.bucket,
 		Key:    &key,
 	}
 	if offset > 0 {
-		input.Range = aws.String(fmt.Sprintf("bytes=%d-", offset))
+		input.Range = aws.String(fmt.Sprintf("bytes=%d-%d", offset, size-1))
 	}
 	out, err := s3Client.transferManager.GetObject(ctx, input, func(o *transfermanager.Options) {
 		o.Concurrency = s3Client.downloadConfig.concurrency
 		o.PartSizeBytes = s3Client.downloadConfig.partSize
 		o.GetObjectBufferSize = s3Client.downloadConfig.bufferSize
 		o.GetObjectType = tmtypes.GetObjectRanges
-		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 	})
 	if err != nil {
 		cancel()
@@ -749,7 +754,7 @@ func (s3Client *s3Client) touch(ctx context.Context, key string, size *int64) (e
 
 func (s3Client *s3Client) ReaderAt(ctx context.Context, desc ocispecs.Descriptor) (content.ReaderAt, error) {
 	readerAtCloser := toReaderAtCloser(func(offset int64) (io.ReadCloser, error) {
-		return s3Client.getReader(ctx, s3Client.blobKey(desc.Digest), offset)
+		return s3Client.getReader(ctx, s3Client.blobKey(desc.Digest), offset, desc.Size)
 	})
 	mode := "stream"
 	if s3Client.downloadConfig.concurrency > 0 {
