@@ -9,12 +9,14 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	aws_config "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go/middleware"
@@ -25,6 +27,7 @@ import (
 	cacheimporttypes "github.com/moby/buildkit/cache/remotecache/v1/types"
 	"github.com/moby/buildkit/session"
 	"github.com/moby/buildkit/solver"
+	"github.com/moby/buildkit/util/bklog"
 	"github.com/moby/buildkit/util/compression"
 	"github.com/moby/buildkit/util/progress"
 	"github.com/moby/buildkit/worker"
@@ -51,6 +54,10 @@ const (
 	attrDisableAcceptEncoding = "disable_accept_encoding"
 	attrRetryMode             = "retry_mode"
 	attrRetryMaxAttempts      = "retry_max_attempts"
+	attrDownloadConcurrency   = "download_concurrency"
+	attrDownloadPartSize      = "download_part_size"
+	attrDownloadBufferSize    = "download_buffer_size"
+	defaultDownloadPartSize   = 8 * 1024 * 1024
 	maxCopyObjectSize         = 5 * 1024 * 1024 * 1024
 )
 
@@ -71,6 +78,9 @@ type Config struct {
 	DisableAcceptEncoding bool
 	RetryMode             aws.RetryMode
 	RetryMaxAttempts      int
+	DownloadConcurrency   int
+	DownloadPartSize      int64
+	DownloadBufferSize    int64
 }
 
 func getConfig(attrs map[string]string) (Config, error) {
@@ -180,6 +190,39 @@ func getConfig(attrs map[string]string) (Config, error) {
 		}
 	}
 
+	var downloadConcurrency int
+	downloadConcurrencyStr, ok := attrs[attrDownloadConcurrency]
+	if ok {
+		var err error
+		downloadConcurrency, err = strconv.Atoi(downloadConcurrencyStr)
+		if err != nil || downloadConcurrency < 0 {
+			return Config{}, errors.Errorf("download_concurrency must be a positive integer")
+		}
+	}
+
+	downloadPartSize := int64(defaultDownloadPartSize)
+	downloadPartSizeStr, ok := attrs[attrDownloadPartSize]
+	if ok {
+		var err error
+		downloadPartSize, err = strconv.ParseInt(downloadPartSizeStr, 10, 64)
+		if err != nil || downloadPartSize <= 0 {
+			return Config{}, errors.Errorf("download_part_size must be a positive integer")
+		}
+	}
+
+	var downloadBufferSize int64
+	downloadBufferSizeStr, ok := attrs[attrDownloadBufferSize]
+	if ok {
+		var err error
+		downloadBufferSize, err = strconv.ParseInt(downloadBufferSizeStr, 10, 64)
+		if err != nil || downloadBufferSize <= 0 {
+			return Config{}, errors.Errorf("download_buffer_size must be a positive integer")
+		}
+	}
+	if downloadConcurrency > 0 && downloadBufferSize == 0 {
+		downloadBufferSize = int64(downloadConcurrency) * downloadPartSize
+	}
+
 	return Config{
 		Bucket:                bucket,
 		Region:                region,
@@ -197,6 +240,9 @@ func getConfig(attrs map[string]string) (Config, error) {
 		DisableAcceptEncoding: disableAcceptEncoding,
 		RetryMode:             retryMode,
 		RetryMaxAttempts:      retryMaxAttempts,
+		DownloadConcurrency:   downloadConcurrency,
+		DownloadPartSize:      downloadPartSize,
+		DownloadBufferSize:    downloadBufferSize,
 	}, nil
 }
 
@@ -443,6 +489,13 @@ type s3Client struct {
 	prefix          string
 	blobsPrefix     string
 	manifestsPrefix string
+	downloadConfig  downloadConfig
+}
+
+type downloadConfig struct {
+	concurrency int
+	partSize    int64
+	bufferSize  int64
 }
 
 func newS3Client(ctx context.Context, config Config) (*s3Client, error) {
@@ -487,6 +540,11 @@ func newS3Client(ctx context.Context, config Config) (*s3Client, error) {
 		prefix:          config.Prefix,
 		blobsPrefix:     config.BlobsPrefix,
 		manifestsPrefix: config.ManifestsPrefix,
+		downloadConfig: downloadConfig{
+			concurrency: config.DownloadConcurrency,
+			partSize:    config.DownloadPartSize,
+			bufferSize:  config.DownloadBufferSize,
+		},
 	}, nil
 }
 
@@ -516,7 +574,10 @@ func (s3Client *s3Client) getManifest(ctx context.Context, key string, config *c
 	return true, nil
 }
 
-func (s3Client *s3Client) getReader(ctx context.Context, key string, offset int64) (io.ReadCloser, error) {
+func (s3Client *s3Client) getReader(ctx context.Context, key string, offset, size int64) (io.ReadCloser, error) {
+	if s3Client.downloadConfig.concurrency > 0 {
+		return s3Client.getDownloaderReader(ctx, key, offset, size)
+	}
 	input := &s3.GetObjectInput{
 		Bucket: &s3Client.bucket,
 		Key:    &key,
@@ -530,6 +591,44 @@ func (s3Client *s3Client) getReader(ctx context.Context, key string, offset int6
 		return nil, err
 	}
 	return output.Body, nil
+}
+
+type cancelReadCloser struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (c *cancelReadCloser) Close() error {
+	c.cancel()
+	return nil
+}
+
+// getDownloaderReader streams the blob from offset using parallel ranged GETs.
+// The transfer manager only understands closed ranges ("bytes=start-end"), so
+// the blob size is needed to express "from offset to the end".
+func (s3Client *s3Client) getDownloaderReader(ctx context.Context, key string, offset, size int64) (io.ReadCloser, error) {
+	if offset >= size && offset > 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	input := &transfermanager.GetObjectInput{
+		Bucket: &s3Client.bucket,
+		Key:    &key,
+	}
+	if offset > 0 {
+		input.Range = aws.String(fmt.Sprintf("bytes=%d-%d", offset, size-1))
+	}
+	out, err := s3Client.transferManager.GetObject(ctx, input, func(o *transfermanager.Options) {
+		o.Concurrency = s3Client.downloadConfig.concurrency
+		o.PartSizeBytes = s3Client.downloadConfig.partSize
+		o.GetObjectBufferSize = s3Client.downloadConfig.bufferSize
+		o.GetObjectType = tmtypes.GetObjectRanges
+	})
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return &cancelReadCloser{Reader: out.Body, cancel: cancel}, nil
 }
 
 func (s3Client *s3Client) saveMutableAt(ctx context.Context, key string, body io.Reader) error {
@@ -653,9 +752,76 @@ func (s3Client *s3Client) touch(ctx context.Context, key string, size *int64) (e
 
 func (s3Client *s3Client) ReaderAt(ctx context.Context, desc ocispecs.Descriptor) (content.ReaderAt, error) {
 	readerAtCloser := toReaderAtCloser(func(offset int64) (io.ReadCloser, error) {
-		return s3Client.getReader(ctx, s3Client.blobKey(desc.Digest), offset)
+		return s3Client.getReader(ctx, s3Client.blobKey(desc.Digest), offset, desc.Size)
 	})
-	return &readerAt{ReaderAtCloser: readerAtCloser, size: desc.Size}, nil
+	mode := "stream"
+	if s3Client.downloadConfig.concurrency > 0 {
+		mode = fmt.Sprintf("downloader(concurrency=%d,part_size=%d,buffer_size=%d)", s3Client.downloadConfig.concurrency, s3Client.downloadConfig.partSize, s3Client.downloadConfig.bufferSize)
+	}
+	return &timedReaderAt{
+		ReaderAt: &readerAt{ReaderAtCloser: readerAtCloser, size: desc.Size},
+		ctx:      ctx,
+		digest:   desc.Digest,
+		size:     desc.Size,
+		mode:     mode,
+	}, nil
+}
+
+type timedReaderAt struct {
+	content.ReaderAt
+	ctx    context.Context
+	digest digest.Digest
+	size   int64
+	mode   string
+
+	mu    sync.Mutex
+	start time.Time
+	read  int64
+	done  bool
+}
+
+func (t *timedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	t.mu.Lock()
+	if t.start.IsZero() {
+		t.start = time.Now()
+	}
+	t.mu.Unlock()
+	n, err := t.ReaderAt.ReadAt(p, off)
+	t.mu.Lock()
+	t.read += int64(n)
+	t.mu.Unlock()
+	return n, err
+}
+
+func (t *timedReaderAt) Close() error {
+	err := t.ReaderAt.Close()
+	t.report()
+	return err
+}
+
+func (t *timedReaderAt) report() {
+	t.mu.Lock()
+	if t.done {
+		t.mu.Unlock()
+		return
+	}
+	t.done = true
+	start := t.start
+	n := t.read
+	t.mu.Unlock()
+
+	var d time.Duration
+	if !start.IsZero() {
+		d = time.Since(start)
+	}
+	var rate float64
+	if d > 0 {
+		rate = float64(n) / d.Seconds() / (1024 * 1024)
+	}
+	msg := fmt.Sprintf("s3 cache blob read: digest=%s size=%d read=%d duration=%s rate=%.2fMB/s mode=%s",
+		t.digest, t.size, n, d.Round(time.Millisecond), rate, t.mode)
+	bklog.G(t.ctx).Info(msg)
+	progress.OneOff(t.ctx, msg)(nil)
 }
 
 func (s3Client *s3Client) manifestKey(name string) string {
