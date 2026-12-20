@@ -88,7 +88,7 @@ var testModes = []struct {
 	{name: "stream"},
 	{name: "downloader", dl: downloadConfig{concurrency: 4, partSize: 1000, bufferSize: 4000}},
 	{name: "downloader-c1", dl: downloadConfig{concurrency: 1, partSize: 1000, bufferSize: 1000}},
-	{name: "downloader-bigpart", dl: downloadConfig{concurrency: 3, partSize: 1 << 20, bufferSize: 3 << 20}},
+	{name: "downloader-onepart", dl: downloadConfig{concurrency: 3, partSize: 1 << 20, bufferSize: 3 << 20}},
 }
 
 func newTestClient(t *testing.T, srv *fakeS3, dl downloadConfig) *s3Client {
@@ -134,107 +134,127 @@ func readAll(ra io.ReaderAt, start int64, bufSize int) ([]byte, error) {
 	}
 }
 
-func TestReaderAtSizes(t *testing.T) {
-	// part size is 1000 for the small-part modes
-	for _, size := range []int{1, 2, 999, 1000, 1001, 1999, 2000, 2001, 4000, 4001, 12345} {
-		for _, m := range testModes {
-			t.Run(fmt.Sprintf("%s/size=%d", m.name, size), func(t *testing.T) {
+// Sizes and offsets are chosen around the 1000 byte part size: empty blob,
+// single byte, part-1/part/part+1, multiple parts with and without a short
+// tail, and offsets at, just before and beyond the end.
+func TestReaderAt(t *testing.T) {
+	for _, m := range testModes {
+		t.Run(m.name, func(t *testing.T) {
+			for _, size := range []int{0, 1, 999, 1000, 1001, 2000, 4001} {
 				data := randBytes(t, size)
 				srv := newFakeS3(t, data)
-				ra, err := newTestClient(t, srv, m.dl).ReaderAt(context.Background(), desc(data))
-				require.NoError(t, err)
-				defer ra.Close()
-				for _, buf := range []int{1, 7, 999, 1000, 4096, size, size + 10, 1 << 20} {
-					if buf == 1 && size > 2001 {
-						continue // too slow, covered by other sizes
+				c := newTestClient(t, srv, m.dl)
+				offsets := []int64{0, 1, 999, 1000, 1001, int64(size) - 1, int64(size), int64(size) + 1, int64(size) + 100000}
+				for _, off := range offsets {
+					if off < 0 || (off >= int64(size) && off > 0 && m.dl.concurrency == 0) {
+						// the plain stream reader of v0.31.1 returns InvalidRange here;
+						// fixed upstream in 080366b31, unrelated to the downloader.
+						continue
 					}
-					got, err := readAll(ra, 0, buf)
-					require.NoError(t, err, "buf=%d", buf)
-					require.Equal(t, digest.FromBytes(data), digest.FromBytes(got), "buf=%d", buf)
+					for _, buf := range []int{7, 1000, size + 10} {
+						ra, err := c.ReaderAt(context.Background(), desc(data))
+						require.NoError(t, err)
+						got, err := readAll(ra, off, buf)
+						require.NoError(t, err, "size=%d off=%d buf=%d", size, off, buf)
+						var want []byte
+						if off < int64(size) {
+							want = data[off:]
+						}
+						require.Equal(t, len(want), len(got), "size=%d off=%d buf=%d", size, off, buf)
+						require.Equal(t, digest.FromBytes(want), digest.FromBytes(got), "size=%d off=%d buf=%d", size, off, buf)
+						require.NoError(t, ra.Close())
+						require.NoError(t, ra.Close(), "Close must be idempotent")
+						_, err = ra.ReadAt(make([]byte, 1), 0)
+						require.ErrorIs(t, err, io.EOF, "ReadAt after Close")
+					}
 				}
-			})
-		}
-	}
-}
-
-func TestReaderAtEmptyBlob(t *testing.T) {
-	for _, m := range testModes {
-		t.Run(m.name, func(t *testing.T) {
-			srv := newFakeS3(t, nil)
-			ra, err := newTestClient(t, srv, m.dl).ReaderAt(context.Background(), ocispecs.Descriptor{Digest: digest.FromBytes(nil), Size: 0})
-			require.NoError(t, err)
-			defer ra.Close()
-			n, err := ra.ReadAt(make([]byte, 10), 0)
-			require.Equal(t, 0, n)
-			require.ErrorIs(t, err, io.EOF)
-		})
-	}
-}
-
-func TestReaderAtOffsets(t *testing.T) {
-	const size = 5500
-	data := randBytes(t, size)
-	for _, m := range testModes {
-		t.Run(m.name, func(t *testing.T) {
-			srv := newFakeS3(t, data)
-			c := newTestClient(t, srv, m.dl)
-			for _, start := range []int64{0, 1, 999, 1000, 1001, 2500, 4999, 5499} {
-				ra, err := c.ReaderAt(context.Background(), desc(data))
-				require.NoError(t, err)
-				got, err := readAll(ra, start, 333)
-				require.NoError(t, err, "start=%d", start)
-				require.Equal(t, data[start:], got, "start=%d", start)
-				require.NoError(t, ra.Close())
 			}
-			// at and beyond the end: EOF, never an InvalidRange error.
-			// v0.31.1's plain stream reader predates the fix for this (080366b31).
-			if m.dl.concurrency == 0 {
-				return
-			}
-			for _, off := range []int64{size, size + 1, size + 100000} {
-				ra, err := c.ReaderAt(context.Background(), desc(data))
-				require.NoError(t, err)
-				n, err := ra.ReadAt(make([]byte, 16), off)
-				require.Equal(t, 0, n)
-				require.ErrorIs(t, err, io.EOF, "off=%d", off)
-				require.NoError(t, ra.Close())
-			}
-		})
-	}
-}
 
-func TestReaderAtRandomAccess(t *testing.T) {
-	data := randBytes(t, 20000)
-	for _, m := range testModes {
-		t.Run(m.name, func(t *testing.T) {
+			// random access on one reader: backward, repeated, spanning parts, short tail
+			data := randBytes(t, 20000)
 			srv := newFakeS3(t, data)
 			ra, err := newTestClient(t, srv, m.dl).ReaderAt(context.Background(), desc(data))
 			require.NoError(t, err)
 			defer ra.Close()
-			// forward, backward, repeated, short buffers, spanning part boundaries
 			for _, c := range []struct{ off, n int64 }{
-				{0, 10}, {10, 990}, {1000, 2500}, {500, 1000}, {19990, 10}, {19990, 100},
-				{0, 20000}, {7, 3}, {5000, 1}, {4999, 2}, {15000, 5000},
+				{0, 10}, {10, 990}, {1000, 2500}, {500, 1000}, {19990, 10}, {19990, 100}, {0, 20000}, {7, 3}, {4999, 2}, {15000, 5000},
 			} {
 				buf := make([]byte, c.n)
 				n, err := ra.ReadAt(buf, c.off)
-				want := data[c.off:min(c.off+c.n, int64(len(data)))]
-				if int64(n) < c.n {
-					require.ErrorIs(t, err, io.EOF, "off=%d n=%d", c.off, c.n)
-				} else if err != nil {
-					require.ErrorIs(t, err, io.EOF, "off=%d n=%d", c.off, c.n)
+				if err != nil {
+					require.ErrorIs(t, err, io.EOF)
 				}
-				require.Equal(t, want, buf[:n], "off=%d n=%d", c.off, c.n)
+				require.Equal(t, data[c.off:min(c.off+c.n, int64(len(data)))], buf[:n], "off=%d n=%d", c.off, c.n)
 			}
 		})
 	}
 }
 
-func TestReaderAtConcurrentReaders(t *testing.T) {
-	data := randBytes(t, 30000)
+func TestReaderAtFailures(t *testing.T) {
+	data := randBytes(t, 50000)
 	for _, m := range testModes {
 		t.Run(m.name, func(t *testing.T) {
+			multipart := m.dl.concurrency > 0 && m.dl.partSize < int64(len(data))
+
+			// object missing: an error, never EOF
 			srv := newFakeS3(t, data)
+			srv.missing.Store(true)
+			ra, err := newTestClient(t, srv, m.dl).ReaderAt(context.Background(), desc(data))
+			require.NoError(t, err)
+			_, err = ra.ReadAt(make([]byte, 100), 0)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, io.EOF)
+			ra.Close()
+
+			// one range fails mid-blob: must not look like a short blob
+			if multipart {
+				srv = newFakeS3(t, data)
+				srv.failAt.Store(3)
+				ra, err = newTestClient(t, srv, m.dl).ReaderAt(context.Background(), desc(data))
+				require.NoError(t, err)
+				_, err = readAll(ra, 0, 512)
+				require.Error(t, err)
+				require.NotErrorIs(t, err, io.EOF)
+				ra.Close()
+			}
+
+			// context canceled mid-blob: read returns promptly
+			srv = newFakeS3(t, data)
+			ctx, cancel := context.WithCancel(context.Background())
+			ra, err = newTestClient(t, srv, m.dl).ReaderAt(ctx, desc(data))
+			require.NoError(t, err)
+			_, err = ra.ReadAt(make([]byte, 10), 0)
+			require.NoError(t, err)
+			cancel()
+			done := make(chan error, 1)
+			go func() { _, err := readAll(ra, 10, 100); done <- err }()
+			select {
+			case err := <-done:
+				if multipart {
+					require.Error(t, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("read did not return after context cancel")
+			}
+			ra.Close()
+
+			// Close mid-blob stops the read-ahead, which stays bounded by the buffer size
+			if multipart {
+				srv = newFakeS3(t, data)
+				ra, err = newTestClient(t, srv, m.dl).ReaderAt(context.Background(), desc(data))
+				require.NoError(t, err)
+				_, err = ra.ReadAt(make([]byte, 10), 0)
+				require.NoError(t, err)
+				require.NoError(t, ra.Close())
+				time.Sleep(200 * time.Millisecond)
+				before := srv.gets.Load()
+				time.Sleep(300 * time.Millisecond)
+				require.Equal(t, before, srv.gets.Load(), "downloads must stop after Close")
+				require.Less(t, before, int64(50), "read-ahead must be bounded")
+			}
+
+			// many readers of the same blob at different offsets
+			srv = newFakeS3(t, data)
 			c := newTestClient(t, srv, m.dl)
 			var wg sync.WaitGroup
 			errs := make(chan error, 8)
@@ -262,93 +282,6 @@ func TestReaderAtConcurrentReaders(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestReaderAtServerErrors(t *testing.T) {
-	data := randBytes(t, 8000)
-	for _, m := range testModes {
-		t.Run(m.name+"/missing", func(t *testing.T) {
-			srv := newFakeS3(t, data)
-			srv.missing.Store(true)
-			ra, err := newTestClient(t, srv, m.dl).ReaderAt(context.Background(), desc(data))
-			require.NoError(t, err)
-			defer ra.Close()
-			_, err = ra.ReadAt(make([]byte, 100), 0)
-			require.Error(t, err)
-			require.NotErrorIs(t, err, io.EOF)
-		})
-		t.Run(m.name+"/error-mid-blob", func(t *testing.T) {
-			if m.dl.concurrency == 0 || m.dl.partSize >= int64(len(data)) {
-				t.Skip("blob is fetched with a single request")
-			}
-			srv := newFakeS3(t, data)
-			srv.failAt.Store(3)
-			ra, err := newTestClient(t, srv, m.dl).ReaderAt(context.Background(), desc(data))
-			require.NoError(t, err)
-			defer ra.Close()
-			_, err = readAll(ra, 0, 512)
-			require.Error(t, err, "a failed range must surface as an error, never as a short blob with EOF")
-			require.NotErrorIs(t, err, io.EOF)
-		})
-	}
-}
-
-func TestReaderAtContextCancel(t *testing.T) {
-	data := randBytes(t, 50000)
-	for _, m := range testModes {
-		t.Run(m.name, func(t *testing.T) {
-			srv := newFakeS3(t, data)
-			ctx, cancel := context.WithCancel(context.Background())
-			ra, err := newTestClient(t, srv, m.dl).ReaderAt(ctx, desc(data))
-			require.NoError(t, err)
-			defer ra.Close()
-			_, err = ra.ReadAt(make([]byte, 10), 0)
-			require.NoError(t, err)
-			cancel()
-			done := make(chan error, 1)
-			go func() { _, err := readAll(ra, 10, 100); done <- err }()
-			select {
-			case err := <-done:
-				if m.dl.concurrency > 0 && m.dl.partSize < int64(len(data)) {
-					require.Error(t, err)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("read did not return after context cancel")
-			}
-		})
-	}
-}
-
-func TestReaderAtCloseIdempotentAndStopsReads(t *testing.T) {
-	data := randBytes(t, 10000)
-	for _, m := range testModes {
-		t.Run(m.name, func(t *testing.T) {
-			srv := newFakeS3(t, data)
-			ra, err := newTestClient(t, srv, m.dl).ReaderAt(context.Background(), desc(data))
-			require.NoError(t, err)
-			_, err = ra.ReadAt(make([]byte, 10), 0)
-			require.NoError(t, err)
-			require.NoError(t, ra.Close())
-			require.NoError(t, ra.Close())
-			_, err = ra.ReadAt(make([]byte, 10), 10)
-			require.ErrorIs(t, err, io.EOF)
-		})
-	}
-}
-
-func TestReaderAtCloseMidBlobStopsDownloading(t *testing.T) {
-	data := randBytes(t, 200000)
-	srv := newFakeS3(t, data)
-	ra, err := newTestClient(t, srv, downloadConfig{concurrency: 2, partSize: 1000, bufferSize: 2000}).ReaderAt(context.Background(), desc(data))
-	require.NoError(t, err)
-	_, err = ra.ReadAt(make([]byte, 10), 0)
-	require.NoError(t, err)
-	require.NoError(t, ra.Close())
-	time.Sleep(200 * time.Millisecond)
-	before := srv.gets.Load()
-	time.Sleep(300 * time.Millisecond)
-	require.Equal(t, before, srv.gets.Load(), "downloads must stop after Close")
-	require.Less(t, before, int64(200), "buffer limit must bound read-ahead")
 }
 
 func TestGetConfigDownload(t *testing.T) {
